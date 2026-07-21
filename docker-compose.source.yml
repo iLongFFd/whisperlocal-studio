@@ -1,0 +1,16 @@
+# 可选覆盖配置：使用仓库内附带的 Whisper ASR Webservice 源码构建镜像。
+x-whisper-source: &whisper-source
+  image: whisperlocal-studio/asr:v1.9.1
+  build:
+    context: ./third_party/whisper-asr-webservice
+    dockerfile: Dockerfile
+
+services:
+  whisper-asr:
+    <<: *whisper-source
+
+  whisper-asr-small:
+    <<: *whisper-source
+
+  transcription-gateway:
+    <<: *whisper-source

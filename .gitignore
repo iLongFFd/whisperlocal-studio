@@ -1,0 +1,27 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 不提交本地模型、缓存、转录输入和输出文件。
+cache/
+models/
+downloads/
+uploads/
+*.aac
+*.flac
+*.m4a
+*.mkv
+*.mov
+*.mp3
+*.mp4
+*.ogg
+*.wav
+*.webm
+*.srt
+*.vtt
+*.tsv
