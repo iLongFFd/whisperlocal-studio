@@ -4,12 +4,19 @@ const state = {
   pendingView: null,
   checkedJobIds: new Set(),
   view: 'txt',
-  queueRunning: false
+  queueRunning: false,
+  storageReady: false
 };
 
 let nextJobId = 1;
 const $ = (selector) => document.querySelector(selector);
 const supported = /\.(m4a|mp3|wav|mp4|mov|aac|flac|ogg)$/i;
+const databaseName = 'whisperlocal-studio';
+const databaseVersion = 1;
+const jobStoreName = 'transcription-jobs';
+const settingsStorageKey = 'whisperlocal-studio-settings-v1';
+let databasePromise = null;
+let databaseWriteChain = Promise.resolve();
 
 const languageNames = {
   '': '自动识别', zh: '中文', yue: '粤语', en: '英文', ja: '日语',
@@ -18,6 +25,190 @@ const languageNames = {
 const channelNames = {
   auto: '自动音轨', left: '左声道', right: '右声道', mix: '普通混音', mono: '单声道'
 };
+
+function setPersistenceStatus(message, kind = 'ready') {
+  const element = $('#persistence-status');
+  if (!element) return;
+  element.className = `persistence-status ${kind}`;
+  element.textContent = message;
+}
+
+function openDatabase() {
+  if (databasePromise) return databasePromise;
+  databasePromise = new Promise((resolve, reject) => {
+    if (!window.indexedDB) {
+      reject(new Error('当前浏览器不支持 IndexedDB。'));
+      return;
+    }
+    const request = indexedDB.open(databaseName, databaseVersion);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(jobStoreName)) {
+        request.result.createObjectStore(jobStoreName, { keyPath: 'id' });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('无法打开本地数据库。'));
+  });
+  return databasePromise;
+}
+
+function runStoreTransaction(mode, operation) {
+  return openDatabase().then((database) => new Promise((resolve, reject) => {
+    const transaction = database.transaction(jobStoreName, mode);
+    const store = transaction.objectStore(jobStoreName);
+    operation(store);
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error || new Error('本地数据库写入失败。'));
+    transaction.onabort = () => reject(transaction.error || new Error('本地数据库操作已中止。'));
+  }));
+}
+
+function fileMetadata(file) {
+  return {
+    name: file?.name || '未命名文件',
+    size: Number(file?.size || 0),
+    type: file?.type || '',
+    lastModified: Number(file?.lastModified || 0)
+  };
+}
+
+function serializeJob(job) {
+  const keepSourceFile = job.status === 'waiting' && job.file instanceof Blob;
+  return {
+    id: job.id,
+    file: keepSourceFile ? job.file : null,
+    fileInfo: fileMetadata(job.file),
+    settings: { ...job.settings, apiKey: '' },
+    status: job.status,
+    approvedToRun: false,
+    progress: job.status === 'done' ? 100 : 0,
+    formats: job.formats || null,
+    error: job.error || '',
+    detectedLanguage: job.detectedLanguage || '',
+    audioChannelUsed: job.audioChannelUsed || '',
+    modelUsed: job.modelUsed || ''
+  };
+}
+
+function queueDatabaseWrite(operation) {
+  setPersistenceStatus('正在自动保存到此浏览器…', 'saving');
+  databaseWriteChain = databaseWriteChain
+    .then(operation)
+    .then(() => setPersistenceStatus('自动保存已开启 · API Key 不会保存', 'ready'))
+    .catch((error) => {
+      console.error('自动保存失败：', error);
+      setPersistenceStatus('自动保存失败，请及时下载结果', 'error');
+    });
+  return databaseWriteChain;
+}
+
+function persistJobRecords(jobs) {
+  const records = jobs.map(serializeJob);
+  return queueDatabaseWrite(() => runStoreTransaction('readwrite', (store) => {
+    records.forEach((record) => store.put(record));
+  }));
+}
+
+function clearPersistedJobs() {
+  return queueDatabaseWrite(() => runStoreTransaction('readwrite', (store) => store.clear()));
+}
+
+async function loadPersistedJobs() {
+  const database = await openDatabase();
+  const records = await new Promise((resolve, reject) => {
+    const transaction = database.transaction(jobStoreName, 'readonly');
+    const request = transaction.objectStore(jobStoreName).getAll();
+    request.onsuccess = () => resolve(request.result || []);
+    request.onerror = () => reject(request.error || new Error('无法读取本地任务。'));
+  });
+
+  return records.map((record) => {
+    const info = record.fileInfo || { name: '未命名文件', size: 0, type: '', lastModified: 0 };
+    let file = record.file;
+    if (file instanceof Blob && !(file instanceof File)) {
+      file = new File([file], info.name, { type: info.type, lastModified: info.lastModified });
+    }
+    if (!(file instanceof Blob)) file = info;
+
+    let status = record.status === 'working' ? 'waiting' : record.status;
+    let error = record.error || '';
+    if (status === 'waiting' && !(file instanceof Blob)) {
+      status = 'failed';
+      error = '浏览器没有保留源文件，请重新导入。';
+    }
+
+    return {
+      ...record,
+      file,
+      status,
+      error,
+      approvedToRun: false,
+      progress: status === 'done' ? 100 : 0,
+      restored: true
+    };
+  });
+}
+
+function saveUiSettings() {
+  const settings = {
+    backend: $('#backend').value,
+    localModel: $('#local-model').value,
+    inputLanguage: $('#input-language').value,
+    outputLanguage: $('#output-language').value,
+    exportFormat: $('#export-format').value,
+    audioChannel: $('#audio-channel').value,
+    apiUrl: $('#api-url').value.trim(),
+    remoteModel: $('#remote-model').value.trim()
+  };
+  try {
+    localStorage.setItem(settingsStorageKey, JSON.stringify(settings));
+  } catch (error) {
+    console.warn('无法保存页面设置：', error);
+  }
+}
+
+function restoreUiSettings() {
+  try {
+    const settings = JSON.parse(localStorage.getItem(settingsStorageKey) || '{}');
+    const values = {
+      backend: settings.backend,
+      'local-model': settings.localModel,
+      'input-language': settings.inputLanguage,
+      'output-language': settings.outputLanguage,
+      'export-format': settings.exportFormat,
+      'audio-channel': settings.audioChannel,
+      'api-url': settings.apiUrl,
+      'remote-model': settings.remoteModel
+    };
+    Object.entries(values).forEach(([id, value]) => {
+      if (typeof value === 'string' && value !== '') $(`#${id}`).value = value;
+    });
+  } catch (error) {
+    console.warn('无法恢复页面设置：', error);
+  }
+  $('#api-key').value = '';
+}
+
+async function initializePersistence() {
+  setPersistenceStatus('正在恢复此浏览器中的任务…', 'saving');
+  restoreUiSettings();
+  updateBackendFields();
+  try {
+    state.jobs = await loadPersistedJobs();
+    nextJobId = Math.max(0, ...state.jobs.map((job) => Number(job.id) || 0)) + 1;
+    state.storageReady = true;
+    setPersistenceStatus('自动保存已开启 · API Key 不会保存', 'ready');
+    if (navigator.storage?.persist && navigator.storage?.persisted) {
+      const alreadyPersistent = await navigator.storage.persisted();
+      if (!alreadyPersistent) await navigator.storage.persist();
+    }
+  } catch (error) {
+    console.error('无法恢复本地任务：', error);
+    setPersistenceStatus('自动保存不可用，请及时下载结果', 'error');
+  }
+  renderQueue();
+  renderResults();
+}
 
 async function checkService() {
   try {
@@ -113,7 +304,9 @@ function updateResultSelection(completed = completedJobs()) {
 
   const downloadButton = $('#download-checked');
   downloadButton.disabled = checked === 0;
-  downloadButton.textContent = checked ? `下载所选（${checked}）` : '下载所选';
+  downloadButton.textContent = checked > 1
+    ? `打包下载（${checked}）`
+    : checked === 1 ? '下载所选（1）' : '下载所选';
 }
 
 function renderResults() {
@@ -266,6 +459,7 @@ async function transcribe(job) {
   }
 
   if (!job.removed) {
+    await persistJobRecords([job]);
     renderQueue();
     renderResults();
   }
@@ -287,11 +481,22 @@ async function pumpQueue() {
   }
 }
 
-function startTranscription() {
+async function startTranscription() {
   const pending = state.jobs.filter((job) =>
     job.status === 'waiting' && !job.approvedToRun && !job.removed
   );
   if (!pending.length) return;
+
+  const restoredRemoteJobs = pending.filter((job) => job.settings.backend === 'remote' && !job.settings.apiKey);
+  if (restoredRemoteJobs.length) {
+    const apiKey = $('#api-key').value.trim();
+    if ($('#backend').value !== 'remote' || !apiKey) {
+      alert('刷新后不会保存 API Key。请切换到“第三方兼容 API”，重新填写 API Key，再点击开始转录。');
+      return;
+    }
+    restoredRemoteJobs.forEach((job) => { job.settings.apiKey = apiKey; });
+  }
+
   pending.forEach((job) => { job.approvedToRun = true; });
   renderQueue();
   pumpQueue();
@@ -303,6 +508,7 @@ function cancelJob(job) {
     job.status = 'canceled';
     job.error = '任务已取消。';
     renderQueue();
+    persistJobRecords([job]);
     return;
   }
   if (job.status === 'working') job.controller?.abort();
@@ -415,26 +621,146 @@ async function addFiles(files) {
   }));
   state.jobs.push(...jobs);
   renderQueue();
+  await persistJobRecords(jobs);
+}
+
+function downloadBlob(blob, fileName) {
+  const anchor = document.createElement('a');
+  anchor.href = URL.createObjectURL(blob);
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
 }
 
 function downloadJob(job) {
   const format = $('#export-format').value;
   if (!job?.formats?.[format]) return;
   const blob = new Blob([job.formats[format]], { type: 'text/plain;charset=utf-8' });
-  const anchor = document.createElement('a');
-  anchor.href = URL.createObjectURL(blob);
-  anchor.download = outputFileName(job, format);
-  anchor.click();
-  URL.revokeObjectURL(anchor.href);
+  downloadBlob(blob, outputFileName(job, format));
 }
 
 function downloadSelected() {
   downloadJob(state.selected);
 }
 
+let crc32Table = null;
+
+function getCrc32Table() {
+  if (crc32Table) return crc32Table;
+  crc32Table = new Uint32Array(256);
+  for (let index = 0; index < 256; index += 1) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = (value >>> 1) ^ ((value & 1) ? 0xedb88320 : 0);
+    }
+    crc32Table[index] = value >>> 0;
+  }
+  return crc32Table;
+}
+
+function crc32(bytes) {
+  const table = getCrc32Table();
+  let value = 0xffffffff;
+  bytes.forEach((byte) => {
+    value = (value >>> 8) ^ table[(value ^ byte) & 0xff];
+  });
+  return (value ^ 0xffffffff) >>> 0;
+}
+
+function zipDateTime(date = new Date()) {
+  const year = Math.min(2107, Math.max(1980, date.getFullYear()));
+  return {
+    time: (date.getHours() << 11) | (date.getMinutes() << 5) | Math.floor(date.getSeconds() / 2),
+    date: ((year - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate()
+  };
+}
+
+function buildZipBlob(entries) {
+  const encoder = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let localOffset = 0;
+  let centralSize = 0;
+  const { time, date } = zipDateTime();
+
+  entries.forEach((entry) => {
+    const nameBytes = encoder.encode(entry.name);
+    const dataBytes = encoder.encode(entry.content);
+    const checksum = crc32(dataBytes);
+
+    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const localView = new DataView(localHeader.buffer);
+    localView.setUint32(0, 0x04034b50, true);
+    localView.setUint16(4, 20, true);
+    localView.setUint16(6, 0x0800, true);
+    localView.setUint16(8, 0, true);
+    localView.setUint16(10, time, true);
+    localView.setUint16(12, date, true);
+    localView.setUint32(14, checksum, true);
+    localView.setUint32(18, dataBytes.length, true);
+    localView.setUint32(22, dataBytes.length, true);
+    localView.setUint16(26, nameBytes.length, true);
+    localHeader.set(nameBytes, 30);
+    localParts.push(localHeader, dataBytes);
+
+    const centralHeader = new Uint8Array(46 + nameBytes.length);
+    const centralView = new DataView(centralHeader.buffer);
+    centralView.setUint32(0, 0x02014b50, true);
+    centralView.setUint16(4, 20, true);
+    centralView.setUint16(6, 20, true);
+    centralView.setUint16(8, 0x0800, true);
+    centralView.setUint16(10, 0, true);
+    centralView.setUint16(12, time, true);
+    centralView.setUint16(14, date, true);
+    centralView.setUint32(16, checksum, true);
+    centralView.setUint32(20, dataBytes.length, true);
+    centralView.setUint32(24, dataBytes.length, true);
+    centralView.setUint16(28, nameBytes.length, true);
+    centralView.setUint32(42, localOffset, true);
+    centralHeader.set(nameBytes, 46);
+    centralParts.push(centralHeader);
+
+    localOffset += localHeader.length + dataBytes.length;
+    centralSize += centralHeader.length;
+  });
+
+  const end = new Uint8Array(22);
+  const endView = new DataView(end.buffer);
+  endView.setUint32(0, 0x06054b50, true);
+  endView.setUint16(8, entries.length, true);
+  endView.setUint16(10, entries.length, true);
+  endView.setUint32(12, centralSize, true);
+  endView.setUint32(16, localOffset, true);
+  return new Blob([...localParts, ...centralParts, end], { type: 'application/zip' });
+}
+
+function archiveEntries(jobs, format) {
+  const nameCounts = new Map();
+  return jobs.map((job) => {
+    const rawBase = job.file.name.replace(/\.[^.]+$/, '');
+    const safeBase = rawBase.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim() || '转录结果';
+    const key = safeBase.toLocaleLowerCase();
+    const count = (nameCounts.get(key) || 0) + 1;
+    nameCounts.set(key, count);
+    return {
+      name: `${safeBase}${count > 1 ? ` (${count})` : ''}.${format}`,
+      content: job.formats[format]
+    };
+  });
+}
+
 function downloadCheckedJobs() {
   const jobs = completedJobs().filter((job) => state.checkedJobIds.has(job.id));
-  jobs.forEach((job) => downloadJob(job));
+  if (!jobs.length) return;
+  if (jobs.length === 1) {
+    downloadJob(jobs[0]);
+    return;
+  }
+  const format = $('#export-format').value;
+  const zip = buildZipBlob(archiveEntries(jobs, format));
+  downloadBlob(zip, `whisperlocal-results-${format}.zip`);
 }
 
 function updateBackendFields() {
@@ -470,7 +796,7 @@ $('#select-all-results').onchange = (event) => {
 
 $('#download-checked').onclick = downloadCheckedJobs;
 
-$('#clear').onclick = () => {
+$('#clear').onclick = async () => {
   state.jobs.forEach((job) => {
     job.removed = true;
     job.controller?.abort();
@@ -484,6 +810,7 @@ $('#clear').onclick = () => {
   closeViewer();
   renderQueue();
   renderResults();
+  await clearPersistedJobs();
 };
 
 $('#view-confirm').addEventListener('close', (event) => {
@@ -505,8 +832,12 @@ $('#copy').onclick = async () => {
   setTimeout(() => { $('#copy').textContent = '复制'; }, 1200);
 };
 
-$('#backend').onchange = updateBackendFields;
+$('#backend').onchange = () => {
+  updateBackendFields();
+  saveUiSettings();
+};
 $('#export-format').onchange = () => {
+  saveUiSettings();
   renderResults();
   if (state.selected) {
     $('#result-name').textContent = outputFileName(state.selected);
@@ -515,8 +846,11 @@ $('#export-format').onchange = () => {
 };
 $('#download-selected').onclick = downloadSelected;
 
-updateBackendFields();
-renderQueue();
-renderResults();
+['local-model', 'input-language', 'output-language', 'audio-channel', 'api-url', 'remote-model']
+  .forEach((id) => {
+    $(`#${id}`).addEventListener('change', saveUiSettings);
+  });
+
+initializePersistence();
 checkService();
 setInterval(checkService, 15000);
