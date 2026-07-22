@@ -22,6 +22,25 @@
   cursor: not-allowed;
 }
 
+.persistence-status {
+  margin: 0;
+  padding: 9px 20px;
+  border-bottom: 1px solid #eef0f2;
+  background: #f7fbf8;
+  color: #3d7b51;
+  font-size: 12px;
+}
+
+.persistence-status.saving {
+  background: #f7f9fc;
+  color: #6d7581;
+}
+
+.persistence-status.error {
+  background: #fff5f5;
+  color: #bd3d42;
+}
+
 .settings {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
